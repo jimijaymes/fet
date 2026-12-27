@@ -1,0 +1,1 @@
+lookup cases 6000000 differing bits 0; feedback samples 1152000 differing bits 0 max difference 0

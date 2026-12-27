@@ -11,10 +11,11 @@ private:
  struct Choice {juce::ComboBox combo;juce::Label label;std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> attachment;};
  FETProcessor& processor;
  std::array<Dial,10> dials;
- std::array<Choice,6> choices;
+ std::array<Choice,7> choices;
  juce::ToggleButton clean,linkIron;
  std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> cleanAttachment,linkAttachment;
  void timerCallback() override {repaint();}
  void updateIron();
  JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(FETEditor)
 };
+

@@ -32,15 +32,82 @@ juce::AudioProcessorValueTreeState::ParameterLayout FETProcessor::layout(){
  f("scFreq","Sidechain Parametric Frequency (Hz)",50,12000,1000);
  f("scGain","Sidechain Parametric Gain (dB)",-18,18,0);
  f("scQ","Sidechain Parametric Q",.2,8,1);
+ p.add(std::make_unique<C>(juce::ParameterID{"oversampling",1},"Oversampling",juce::StringArray{"Off (1x)","2x","4x","8x"},2));
  return p;
 }
 FETProcessor::FETProcessor():AudioProcessor(BusesProperties().withInput("Input",juce::AudioChannelSet::stereo(),true).withOutput("Output",juce::AudioChannelSet::stereo(),true)),parameters(*this,nullptr,"STATE",layout()){}
-void FETProcessor::prepareToPlay(double sr,int){sampleRate=sr;states={};setLatencySamples(0);}
+void FETProcessor::prepareToPlay(double sr,int maxBlock){
+ sampleRate=sr;states={};blockSize=juce::jmax(1,maxBlock);
+ const double ratios[]={4.,8.,12.,20.},widths[]={5.,14.,9.};
+ for(int r=0;r<4;++r)for(int w=0;w<3;++w)fetTables[(size_t)(r*3+w)].prepare(ratios[r],widths[w]);
+ stageBuffer.setSize(2,blockSize);matchedDryBuffer.setSize(2,blockSize);writePosition=0;activeOversampling=-1;fixedLatency=0;
+ for(int i=0;i<3;++i){
+  auto& os=oversamplers[(size_t)i];
+  os=std::make_unique<juce::dsp::Oversampling<float>>(2,(size_t)(i+1),juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR,true,true);
+  os->initProcessing((size_t)blockSize);os->reset();
+  auto& dryOS=dryOversamplers[(size_t)i];
+  dryOS=std::make_unique<juce::dsp::Oversampling<float>>(2,(size_t)(i+1),juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR,true,true);
+  dryOS->initProcessing((size_t)blockSize);dryOS->reset();
+  fixedLatency=juce::jmax(fixedLatency,(int)std::round(os->getLatencyInSamples()));
+ }
+ for(auto& v:dryDelay)v.assign((size_t)fixedLatency+1,0.f);
+ for(auto& v:wetDelay)v.assign((size_t)fixedLatency+1,0.f);
+ setLatencySamples(fixedLatency);
+}
 void FETProcessor::processBlock(juce::AudioBuffer<float>& buffer,juce::MidiBuffer&){
  juce::ScopedNoDenormals noDenormals;
  const int n=buffer.getNumSamples(),channels=juce::jmin(2,buffer.getNumChannels());
+ if(n<=0||channels<=0)return;
+ const auto v=[&](const char* id){return parameters.getRawParameterValue(id)->load(std::memory_order_relaxed);};
+ const float in=db(v("input")),out=db(v("output")),mix=v("mix")*.01f;
+ const int choice=juce::jlimit(0,3,(int)v("oversampling")),factor=1<<choice;
+ auto* os=choice?oversamplers[(size_t)(choice-1)].get():nullptr;
+ auto* dryOS=choice?dryOversamplers[(size_t)(choice-1)].get():nullptr;
+ if(activeOversampling!=choice){if(os)os->reset();if(dryOS)dryOS->reset();activeOversampling=choice;}
+ const int delay=os?(int)std::round(os->getLatencyInSamples()):0;
+ const int pad=fixedLatency-delay,ringSize=(int)dryDelay[0].size();
+ const double hostRate=sampleRate;
+ double total=0.;
+ for(int offset=0;offset<n;offset+=blockSize){
+  const int count=juce::jmin(blockSize,n-offset);
+  for(int c=0;c<2;++c){
+   if(c<channels)stageBuffer.copyFrom(c,0,buffer,c,offset,count);
+   else stageBuffer.clear(c,0,count);
+  }
+  if(dryOS){
+   for(int c=0;c<2;++c)matchedDryBuffer.copyFrom(c,0,stageBuffer,c,0,count);
+   auto dryBlock=juce::dsp::AudioBlock<float>(matchedDryBuffer).getSubBlock(0,(size_t)count);
+   dryOS->processSamplesUp(dryBlock);dryOS->processSamplesDown(dryBlock);
+  }
+  auto base=juce::dsp::AudioBlock<float>(stageBuffer).getSubBlock(0,(size_t)count),up=base;
+  if(os)up=os->processSamplesUp(base);
+  float* ptrs[2]={up.getChannelPointer(0),up.getChannelPointer(1)};
+  juce::AudioBuffer<float> chunk(ptrs,channels,(int)up.getNumSamples());
+  sampleRate=hostRate*factor;
+  total+=processWet(chunk,(int)up.getNumSamples())*count;
+  sampleRate=hostRate;
+  if(os)os->processSamplesDown(base);
+  for(int c=0;c<channels;++c){
+   auto* dest=buffer.getWritePointer(c,offset);const auto* src=stageBuffer.getReadPointer(c);
+   auto& dr=dryDelay[(size_t)c];auto& wr=wetDelay[(size_t)c];
+   for(int i=0;i<count;++i){
+    const int w=(writePosition+i)%ringSize;
+    const float d=(dryOS?matchedDryBuffer.getSample(c,i):dest[i])*in,wet=src[i];
+    dr[(size_t)w]=d;wr[(size_t)w]=wet;
+    const float dry=dr[(size_t)((w+ringSize-pad)%ringSize)];
+    const float aligned=wr[(size_t)((w+ringSize-pad)%ringSize)];
+    dest[i]=(aligned*mix+dry*(1.f-mix))*out;
+   }
+  }
+  writePosition=(writePosition+count)%ringSize;
+ }
+ for(int c=channels;c<buffer.getNumChannels();++c)buffer.clear(c,0,n);
+ gainReduction.store((float)(total/n),std::memory_order_relaxed);
+}
+float FETProcessor::processWet(juce::AudioBuffer<float>& buffer,int n){
+ const int channels=juce::jmin(2,buffer.getNumChannels());
  const auto v=[&](const char* id)->float{return parameters.getRawParameterValue(id)->load(std::memory_order_relaxed);};
- const float input=db(v("input")),output=db(v("output")),drive=v("drive")*.01f,mix=v("mix")*.01f;
+ const float input=db(v("input")),drive=v("drive")*.01f;
  const int revision=juce::jlimit(0,2,(int)v("revision"));
  const int ratioChoice=juce::jlimit(0,4,(int)v("ratio"));
  const bool allButtons=ratioChoice==4;
@@ -65,13 +132,28 @@ void FETProcessor::processBlock(juce::AudioBuffer<float>& buffer,juce::MidiBuffe
  // Drive is a colour-only offset. 50% is unity/neutral; detector and gain reduction are independent.
  const float colourDb=(drive-.5f)*24.f;
  const float colourGain=db(colourDb);
- const float colourTrim=db(-colourDb);
+ // Generic trial: deliberately same pad and compensation for all revisions.
+ const bool physical=!allButtons&&!clean;
+ const auto& table=fetTables[(size_t)(juce::jmin(3,ratioChoice)*3+(int)v("knee"))];
+ const auto circuit=studio_fet::Settings::make(sampleRate,ratio,width,
+  slowAttack*std::pow(.000020f/slowAttack,attackPosition),
+  fastRelease*std::pow(slowRelease/fastRelease,1.f-releasePosition),
+  scHPF,scFreq,q,scGain,.25,.01);
+ const float makeupRise=tc(.18f,sampleRate),makeupFall=tc(.50f,sampleRate);
+ const float hp[]={0,22,12,24,9,28,14,18},lp[]={0,19000,17500,21000,22000,15500,18500,19500};
+ float lowPoles[8],highPoles[8],leakPoles[8];
+ for(int j=0;j<8;++j){lowPoles[j]=pole(hp[j],sampleRate);highPoles[j]=pole(lp[j],sampleRate);leakPoles[j]=pole(hp[j]*.55f,sampleRate);}
  const float inputLowPole=pole(110,sampleRate),inputFluxPole=pole(35,sampleRate),inputHighPole=pole(12000,sampleRate);
  const float outputLowPole=pole(155,sampleRate),outputFluxPole=pole(43,sampleRate),outputHighPole=pole(12500,sampleRate);
  const float ampPole=pole(8500,sampleRate),biasPole=pole(24,sampleRate);
  float totalGR=0;
  for(int c=0;c<channels;++c){
   auto& s=states[(size_t)c];auto* samples=buffer.getWritePointer(c);
+  if(s.feedbackActive!=physical){
+   if(physical){s.feedback={};s.feedback.env=s.env*db(-s.lastGR);}
+   else{s.env=(float)s.feedback.env*db(s.lastGR);s.scHPx=s.scHPy=s.scLow=s.scBand=0.f;}
+   s.feedbackActive=physical;
+  }
   for(int i=0;i<n;++i){
    const float dry=samples[i]*input;
    const float hot=dry;
@@ -82,20 +164,18 @@ void FETProcessor::processBlock(juce::AudioBuffer<float>& buffer,juce::MidiBuffe
    // independently normalised amplifier branch. Rev G is transformerless.
    const auto transformer=[&](float x,int model,bool outputStage)->float {
     if(model==0)return x;
-    const float hp[]={0,22,12,24,9,28,14,18};
-    const float lp[]={0,19000,17500,21000,22000,15500,18500,19500};
     const float asym[]={0,.035f,.085f,.075f,.045f,.02f,.095f,.045f};
     const float magnetDrive[]={0,.65f,1.1f,.8f,1.3f,.7f,1.35f,1.0f};
     const float amplifierDrive[]={0,.25f,.9f,.8f,1.1f,.2f,1.0f,1.15f};
     float& low=outputStage?s.outputCoreLow:s.inputCoreLow;
     float& high=outputStage?s.outputCoreHigh:s.inputCoreHigh;
     float& flux=outputStage?s.outputFlux:s.inputFlux;
-    const float lowPole=pole(hp[model],sampleRate);
-    const float highPole=pole(lp[model],sampleRate);
+    const float lowPole=lowPoles[model];
+    const float highPole=highPoles[model];
     low=lowPole*low+(1.f-lowPole)*x;
     high=highPole*high+(1.f-highPole)*x;
     const float ac=x-low;
-    const float leak=pole(hp[model]*.55f,sampleRate);
+    const float leak=leakPoles[model];
     flux=leak*flux+(1.f-leak)*ac*(140.f/juce::jmax(10.f,hp[model]));
     // Neutral FET Drive is equivalent to unity drive in Saturator.
     const float stageDrive=colourGain;
@@ -120,6 +200,10 @@ void FETProcessor::processBlock(juce::AudioBuffer<float>& buffer,juce::MidiBuffe
      coloured=.94f*hot+.06f*std::tanh(z)/juce::jmax(.1f,gDrive);
     }else coloured=transformer(hot,5,false);
    }
+   float gr=0.f;
+   if(physical){
+    coloured=(float)s.feedback.process(coloured,circuit,table);gr=(float)s.feedback.gr;
+   }else{
    float detected=hpAlpha*(s.scHPy+coloured-s.scHPx);
    s.scHPx=coloured;s.scHPy=detected;
    // TPT state-variable band-pass for the sidechain parametric bell.
@@ -133,7 +217,7 @@ void FETProcessor::processBlock(juce::AudioBuffer<float>& buffer,juce::MidiBuffe
    const float k=mag>s.env?ac:rc;
    s.env=k*s.env+(1.f-k)*mag;
    const float level=juce::Decibels::gainToDecibels(juce::jmax(s.env,1e-8f),-160.f);
-   float gr=kneeGain(level+18.f,ratio,width);
+   gr=kneeGain(level+18.f,ratio,width);
    if(allButtons){
     // Inspired by the 1176 all-ratios-in interaction: irregular knee,
     // stronger gain reduction and additional envelope-dependent movement.
@@ -142,8 +226,9 @@ void FETProcessor::processBlock(juce::AudioBuffer<float>& buffer,juce::MidiBuffe
     gr=kneeGain(over,12.f,11.f)+.20f*push*push/(12.f+push);
     gr=juce::jlimit(0.f,48.f,gr);
    }
-   totalGR+=gr;
    coloured*=db(-gr);
+   }
+   totalGR+=gr;s.lastGR=gr;
    if(!clean){
     // Rev F and G share the later push-pull Class AB output topology.
     // Rev G differs primarily in its transformerless differential input.
@@ -168,18 +253,19 @@ void FETProcessor::processBlock(juce::AudioBuffer<float>& buffer,juce::MidiBuffe
    }
    // Post-output-stage makeup only: cannot affect amplifier/transformer saturation.
    const float targetMakeup=juce::jlimit(0.f,9.f,gr*.65f);
-   const float mc=tc(targetMakeup>s.makeupDb?.18f:.50f,sampleRate);
+   const float mc=targetMakeup>s.makeupDb?makeupRise:makeupFall;
    s.makeupDb=mc*s.makeupDb+(1.f-mc)*targetMakeup;
    const float postStageMakeup=db(s.makeupDb);
    const float wet=coloured*postStageMakeup;
    // Output trim is the final gain stage, after output transformer and makeup.
-   samples[i]=(wet*mix+dry*(1.f-mix))*output;
+   samples[i]=wet;
   }
  }
  for(int c=channels;c<buffer.getNumChannels();++c)buffer.clear(c,0,n);
- gainReduction.store(totalGR/juce::jmax(1,n*channels),std::memory_order_relaxed);
+ return totalGR/juce::jmax(1,n*channels);
 }
 juce::AudioProcessorEditor* FETProcessor::createEditor(){return new FETEditor(*this);}
 void FETProcessor::getStateInformation(juce::MemoryBlock& b){auto xml=parameters.copyState().createXml();copyXmlToBinary(*xml,b);}
 void FETProcessor::setStateInformation(const void* data,int size){if(auto xml=getXmlFromBinary(data,size))if(xml->hasTagName(parameters.state.getType()))parameters.replaceState(juce::ValueTree::fromXml(*xml));}
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter(){return new FETProcessor();}
+
